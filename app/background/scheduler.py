@@ -8,12 +8,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional
 import structlog
 
+from app.background.locks import release_advisory_lock, try_advisory_lock
 from app.background.models import BackgroundJobState
 from app.background.registry import RegisteredJob, registry
 from app.background.runner import job_runner
 from app.config import settings
 from app.database import SessionLocal
-from sqlalchemy import text
 
 logger = structlog.get_logger()
 
@@ -98,26 +98,15 @@ class JobScheduler:
         return int(h[:8], 16)
 
     def _try_lock(self, db, lock_id: int):
-        """Take the sweep's advisory lock on a connection of its own; None if another worker has it.
+        """Take the sweep's advisory lock; None if another worker has it (app/background/locks.py).
 
-        Not through the Session: it hands its connection back to the pool on commit, so the
-        unlock could go out on a different connection and leave the lock held until the pool
-        recycles the first one, skipping this sweep in every other connection meanwhile.
+        Not on the Session's connection: the sweep commits on that one, which would end the
+        lock's transaction and release the lock mid-sweep.
         """
-        conn = db.get_bind().connect()
-        acquired = conn.execute(text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": lock_id}).scalar()
-        conn.commit()  # a session-level advisory lock outlives the transaction
-        if not acquired:
-            conn.close()
-            return None
-        return conn
+        return try_advisory_lock(db.get_bind(), lock_id)
 
-    def _unlock(self, conn, lock_id: int) -> None:
-        try:
-            conn.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id})
-            conn.commit()
-        finally:
-            conn.close()
+    def _unlock(self, lock, lock_id: int) -> None:
+        release_advisory_lock(lock)
 
     def _run_sweep(self, job: RegisteredJob, loop: asyncio.AbstractEventLoop) -> None:
         """Execute one sweep: lock -> read watermark -> sweep -> enqueue -> advance watermark."""

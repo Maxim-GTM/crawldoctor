@@ -91,3 +91,36 @@ def test_sweep_skipped_while_another_worker_holds_the_lock(scheduler, monkeypatc
     sched._run_sweep(_job(job), loop=None)
 
     assert job.sweeps == 0
+
+
+class _FailingJob(_CountingJob):
+    def sweep(self, db, since):
+        super().sweep(db, since)
+        raise RuntimeError("maxdar is down")
+
+
+@pytest.mark.parametrize("job", [_CountingJob(), _FailingJob()])
+def test_sweep_lock_is_released_after_the_sweep(monkeypatch, job):
+    # The lock's transaction stays open for the whole sweep and ends after it, failed or not.
+    engine = create_engine("sqlite://")
+    BackgroundJobState.__table__.create(engine)
+    monkeypatch.setattr(scheduler_mod, "SessionLocal", sessionmaker(bind=engine))
+    calls = []
+    lock = object()
+
+    def fake_try(bind, key):
+        calls.append(("lock", key, job.sweeps))
+        return lock
+
+    def fake_release(held):
+        calls.append(("release", held is lock, job.sweeps))
+
+    monkeypatch.setattr(scheduler_mod, "try_advisory_lock", fake_try)
+    monkeypatch.setattr(scheduler_mod, "release_advisory_lock", fake_release)
+    sched = JobScheduler()
+
+    sched._run_sweep(_job(job), loop=None)
+
+    key = sched._advisory_lock_id("reconcile_leads")
+    assert calls == [("lock", key, 0), ("release", True, 1)]
+    engine.dispose()
