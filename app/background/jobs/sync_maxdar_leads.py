@@ -1,10 +1,11 @@
-"""Copy the demo and enterprise requests the tracker missed from maxdar.
+"""Copy the demo, enterprise and Edge access requests the tracker missed from maxdar.
 
 The tracker loads through Google Tag Manager, which ad and privacy blockers stop: between
 2026-10-12 and 2026-11-02 it recorded 68 of the 121 demo and enterprise requests, and on 2026-11-02
-none of the four Bifrost demos. Their browsers sent nothing, not even a page view. maxdar (the GTM
-team's Neon project) gets every submission of those forms, so this job reads them there through
-maxdar_database_url and records the ones the tracker didn't:
+none of the four Bifrost demos. Their browsers sent nothing, not even a page view. The Edge access
+form is a Tally embed the tracker only sees through Tally's postMessage, which the same blockers
+stop. maxdar (the GTM team's Neon project) gets every submission of those forms, so this job reads
+them there through maxdar_database_url and records the ones the tracker didn't:
 
 - a submission the tracker has (a form fill with the same email within 30 minutes) is left alone;
 - any other is stored as a form_submit with tracking_method "server", on the client of an existing
@@ -35,6 +36,7 @@ logger = structlog.get_logger()
 FORM_PAGES = {
     "Bifrost Demos": "https://www.getmaxim.ai/book-a-demo",
     "Enterprise License Requests": "https://www.getmaxim.ai/enterprise",
+    "Edge Access Request": "https://www.getmaxim.ai/edge/request-access",
 }
 
 # A submission maxdar got in the last two minutes waits for the next sweep: the tracker's own
@@ -64,7 +66,7 @@ def _maxdar():
 
 
 def fetch_submissions(since: datetime, until: datetime) -> List[Mapping[str, Any]]:
-    """maxdar's demo and enterprise requests received in (since, until], oldest first."""
+    """maxdar's demo, enterprise and Edge access requests received in (since, until], oldest first."""
     with _maxdar().connect() as conn:
         return conn.execute(text("""
             SELECT id, category, booked_email, first_name, last_name, company_size,

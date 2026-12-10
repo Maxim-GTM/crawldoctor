@@ -13,7 +13,7 @@ from app.background.jobs.recompute_journey import RecomputeJourney
 from app.background.jobs.sync_maxdar_leads import SyncMaxdarLeads
 from app.models.summary import JourneyFormFill, JourneySummary, LeadSummary
 from app.models.visit import Visit, VisitEvent, VisitSession
-from app.services.lead_classification import DEMO_BIFROST, ENTERPRISE
+from app.services.lead_classification import DEMO_BIFROST, EDGE, ENTERPRISE
 
 DEMO_PAGE = "https://www.getmaxim.ai/book-a-demo"
 SUBMITTED = datetime(2026, 11, 2, 4, 19, 40, tzinfo=timezone.utc)
@@ -96,6 +96,29 @@ def test_enterprise_request_is_an_enterprise_lead(db, maxdar):
 
     lead = db.get(LeadSummary, payload["client_id"])
     assert (lead.lead_type, lead.captured_path) == (ENTERPRISE, "/enterprise")
+
+
+def test_edge_request_is_an_edge_lead(db, maxdar):
+    maxdar["rows"] = [_row(category="Edge Access Request")]
+
+    [payload] = _sync(db)
+
+    lead = db.get(LeadSummary, payload["client_id"])
+    assert (lead.lead_type, lead.captured_path) == (EDGE, "/edge/request-access")
+
+
+def test_edge_request_the_tracker_saw_through_tally_is_left_alone(db, maxdar):
+    # tracker.js keys Tally answers by question title.
+    db.add(VisitEvent(client_id="cid-1", event_type="form_submit", page_url="https://www.getmaxim.ai/edge/request-access",
+                      path="/edge/request-access", timestamp=SUBMITTED - timedelta(seconds=3),
+                      event_data={"action": "tally:aQzaGb", "tracking_method": "javascript", "source": "tally_embed",
+                                  "form_values": {"Your name": "Clinton Malson",
+                                                  "Your email address (work email)": "cmalson@uchicago.edu"}}))
+    db.commit()
+    maxdar["rows"] = [_row(category="Edge Access Request")]
+
+    assert _sync(db) == []
+    assert db.query(VisitEvent).count() == 1
 
 
 def test_submission_the_tracker_recorded_is_left_alone(db, maxdar):
