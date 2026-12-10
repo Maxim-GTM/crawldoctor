@@ -18,6 +18,7 @@ from app.models.visit import Visit, VisitEvent, VisitSession
 from app.services.lead_classification import (
     DEMO_BIFROST,
     DEMO_MAXIM,
+    EDGE,
     ENTERPRISE,
     OTHER,
     classify_form_fill,
@@ -28,6 +29,10 @@ ENTERPRISE_FORM = ["Email", "Company HQ", "Company size", "Enter your name",
                    "Have you tried Bifrost OSS?", "Are you using an LLM Gateway today?"]
 DEMO_FORM = ["Email", "LastName", "Location", "FirstName", "CompanySize"]
 DOWNLOAD_FORM = ["role", "email", "lastName", "firstName", "companyName", "companySize"]
+# The Edge access form's Tally questions (form aQzaGb), as the tracker keys them: by title.
+EDGE_FORM = ["Your name", "Your email address (work email)", "Company name", "Company size", "Company HQ",
+             "Which of these coding harnesses does your company use?"]
+EDGE_PAGE = "https://www.getmaxim.ai/edge/request-access"
 BEFORE_MERGE = datetime(2026, 8, 24, 12, 0, tzinfo=timezone.utc)
 AFTER_MERGE = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
 
@@ -71,6 +76,24 @@ def test_classify_form_fill(url, keys, ts, form_id, expected):
     assert _fill(url, keys, ts, form_id) == expected
 
 
+@pytest.mark.parametrize("url, keys, action, expected", [
+    # The tracker's copy of the Tally embed's submission
+    (EDGE_PAGE, EDGE_FORM, "tally:aQzaGb", EDGE),
+    (EDGE_PAGE + "/", EDGE_FORM, "tally:aQzaGb", EDGE),
+    (EDGE_PAGE + "?utm_source=linkedin", EDGE_FORM, "tally:aQzaGb", EDGE),
+    # The same Tally form embedded on another page
+    ("https://www.getmaxim.ai/edge", EDGE_FORM, "tally:aQzaGb", EDGE),
+    # sync_maxdar_leads' copy: the page, maxdar's field names, no action
+    (EDGE_PAGE, ["FirstName", "LastName", "Email", "CompanySize", "Location"], None, EDGE),
+    # The footer's email box on the Edge page stays other
+    (EDGE_PAGE, ["bifrost-support-email"], None, OTHER),
+    # Another Tally form elsewhere is not an Edge request
+    ("https://www.getmaxim.ai/careers", ["Your name", "Email"], "tally:wM2xYz", OTHER),
+])
+def test_edge_access_request(url, keys, action, expected):
+    assert _fill(url, keys, action=action) == expected
+
+
 def test_enterprise_trial_api_submission_is_enterprise():
     assert _fill("https://www.getmaxim.ai/bifrost", ["email", "name"],
                  action="https://www.getmaxim.ai/bifrost/api/enterprise-trial") == ENTERPRISE
@@ -83,6 +106,9 @@ def test_enterprise_trial_api_submission_is_enterprise():
      (ENTERPRISE, "demo_bifrost,demo_maxim,enterprise_license_request,other")),
     ([OTHER], (OTHER, "other")),
     ([], (None, None)),
+    # An Edge request outranks a demo, an enterprise license request outranks both
+    ([DEMO_BIFROST, EDGE, OTHER], (EDGE, "demo_bifrost,edge_access_request,other")),
+    ([EDGE, ENTERPRISE], (ENTERPRISE, "edge_access_request,enterprise_license_request")),
 ])
 def test_summarize_lead(types, expected):
     assert summarize_lead(types) == expected
@@ -135,6 +161,30 @@ def test_recompute_classifies_fills_and_lead(db):
     lead = db.get(LeadSummary, "c1")
     assert lead.lead_type == ENTERPRISE
     assert lead.form_types == "demo_bifrost,enterprise_license_request,other"
+
+
+def test_tally_submission_from_the_tracker_is_an_edge_lead(db):
+    # The event tracker.js sends for a Tally.FormSubmitted message (tests/test_tally_embed.js).
+    db.add(VisitSession(id="s1", ip_address="192.0.2.1", user_agent="ua", client_id="c1"))
+    db.add(Visit(session_id="s1", client_id="c1", ip_address="192.0.2.1", user_agent="ua",
+                 page_url=EDGE_PAGE, path="/edge/request-access", timestamp=AFTER_MERGE))
+    db.add(VisitEvent(session_id="s1", client_id="c1", event_type="form_submit", page_url=EDGE_PAGE,
+                      path="/edge/request-access", timestamp=AFTER_MERGE,
+                      event_data={"id": "edge-request-tally", "name": "Bifrost EDGE", "action": "tally:aQzaGb",
+                                  "method": "POST", "filled_fields": 3,
+                                  "form_values": {"Your name": "Jane Doe",
+                                                  "Your email address (work email)": "jane@acme.com",
+                                                  "Company name": "Acme"},
+                                  "tracking_method": "javascript", "source": "tally_embed",
+                                  "tally": {"form_id": "aQzaGb", "submission_id": "sub-1", "respondent_id": "r-1"}}))
+    db.commit()
+
+    RecomputeJourney().handle(db, {"client_id": "c1"})
+
+    fill = db.query(JourneyFormFill).one()
+    assert (fill.form_type, fill.form_action, fill.form_id) == (EDGE, "tally:aQzaGb", "edge-request-tally")
+    lead = db.get(LeadSummary, "c1")
+    assert (lead.lead_type, lead.email, lead.name) == (EDGE, "jane@acme.com", "Jane Doe")
 
 
 def test_reconcile_picks_up_unclassified_leads(db):

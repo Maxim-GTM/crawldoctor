@@ -736,6 +736,81 @@
       };
     }
 
+    // ---- Tally embeds: forms inside a tally.so iframe ----
+    // The form runs in a cross-origin iframe, so the DOM listeners above never see its submit.
+    // Tally's embed posts its lifecycle to the host page instead (developers.tally.so/widgets/events,
+    // and Tally's own widgets/embed.js reads them the same way): a JSON string
+    //   {"event": "Tally.FormSubmitted", "payload": {id, respondentId, formId, formName, createdAt,
+    //    fields: [{id, title, type, answer: {value, raw}}]}}
+    // Only messages from https://tally.so sent by an iframe on this page count, so pages without
+    // a Tally embed never record anything here.
+    var TALLY_ORIGIN = 'https://tally.so';
+    var TALLY_SKIP_TYPES = ['HIDDEN_FIELDS', 'CALCULATED_FIELDS', 'FILE_UPLOAD', 'SIGNATURE', 'PAYMENT'];
+    var _tallySubmissions = {};
+
+    function tallyFrameOf(source) {
+      try {
+        var frames = document.getElementsByTagName('iframe');
+        for (var i = 0; i < frames.length; i++) {
+          if (frames[i].contentWindow === source) return frames[i];
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    function tallyAnswerText(answer) {
+      var v = answer ? answer.value : null;
+      var list = Array.isArray(v) ? v : [v];
+      var parts = [];
+      for (var i = 0; i < list.length; i++) {
+        var t = typeof list[i];
+        if (t === 'string' || t === 'number' || t === 'boolean') parts.push(String(list[i]));
+      }
+      return parts.join(', ').trim();
+    }
+
+    function trackTallySubmit(payload, frame) {
+      var formId = String(payload.formId || '');
+      var key = payload.id || (formId + ':' + payload.respondentId);
+      if (_tallySubmissions[key]) return;
+      _tallySubmissions[key] = 1;
+
+      var fields = Array.isArray(payload.fields) ? payload.fields : [];
+      var values = {}, filled = 0;
+      for (var i = 0; i < fields.length; i++) {
+        var f = fields[i] || {};
+        var type = String(f.type || '');
+        if (TALLY_SKIP_TYPES.indexOf(type) >= 0) continue;
+        var text = tallyAnswerText(f.answer);
+        if (!text) continue;
+        var name = String(f.title || '').trim() || String(f.id || '') || 'field_' + i;
+        if (values.hasOwnProperty(name)) name = name + ' (' + (f.id || i) + ')';
+        var s = sanitizeValue(text, 0, name, type === 'INPUT_EMAIL' ? 'email' : null);
+        if (s.value !== null) { filled++; values[name] = s.value; }
+      }
+      if (!filled) return;
+
+      sendEvent('form_submit', {
+        id: (frame && frame.id) || null, name: payload.formName || null,
+        action: 'tally:' + formId, method: 'POST',
+        filled_fields: filled, form_values: values,
+        tracking_method: 'javascript', source: 'tally_embed',
+        tally: { form_id: formId || null, submission_id: payload.id || null, respondent_id: payload.respondentId || null }
+      });
+    }
+
+    window.addEventListener('message', function (evt) {
+      try {
+        if (evt.origin !== TALLY_ORIGIN || typeof evt.data !== 'string') return;
+        if (evt.data.indexOf('Tally.FormSubmitted') < 0) return;
+        var frame = tallyFrameOf(evt.source);
+        if (!frame) return;
+        var msg = JSON.parse(evt.data);
+        if (!msg || msg.event !== 'Tally.FormSubmitted' || !msg.payload) return;
+        trackTallySubmit(msg.payload, frame);
+      } catch (_) {}
+    });
+
     // ---- watch for dynamically added forms ----
     try {
       new MutationObserver(function (mutations) {
