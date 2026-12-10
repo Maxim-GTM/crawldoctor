@@ -8,6 +8,7 @@ import structlog
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
+from app.background.locks import release_advisory_lock, try_advisory_lock
 from app.background.models import BackgroundJobState
 from app.config import settings
 from app.models.enrichment import IpEnrichment
@@ -26,7 +27,6 @@ _MAX_DOUBLINGS = 20  # keeps 2^n finite for rows with thousands of attempts
 _PAUSE_KEY = "ip_enrichment:paused_until"
 # Advisory lock so two app workers never send the same batch twice.
 _BATCH_LOCK_ID = 0x1E_E1C4
-_NO_LOCK = object()  # stands in for the lock connection on databases without advisory locks
 
 
 class PermanentLookupError(Exception):
@@ -255,30 +255,11 @@ class IpEnrichmentService:
         db.commit()
 
     def _try_lock(self, db: Session):
-        """Take the batch lock on a connection of its own; returns it, or None if another worker has it.
+        """Take the batch lock; None if another worker has it (app/background/locks.py)."""
+        return try_advisory_lock(db.get_bind(), _BATCH_LOCK_ID)
 
-        Not on the Session's connection: the Session hands that back to the pool on every
-        commit, and an unlock sent on a different connection would leave the lock held.
-        """
-        bind = db.get_bind()
-        if bind.dialect.name != "postgresql":
-            return _NO_LOCK
-        conn = bind.connect()
-        acquired = conn.execute(text("SELECT pg_try_advisory_lock(:id)"), {"id": _BATCH_LOCK_ID}).scalar()
-        conn.commit()  # a session-level advisory lock outlives the transaction
-        if not acquired:
-            conn.close()
-            return None
-        return conn
-
-    def _unlock(self, conn) -> None:
-        if conn is _NO_LOCK:
-            return
-        try:
-            conn.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": _BATCH_LOCK_ID})
-            conn.commit()
-        finally:
-            conn.close()
+    def _unlock(self, lock) -> None:
+        release_advisory_lock(lock)
 
     def _upsert(self, db: Session, data: dict):
         """Write a successful lookup, keeping the earliest first_seen_at."""
