@@ -88,7 +88,15 @@ class Settings(BaseSettings):
     hub_internal_url: str = Field(
         default="",
         validation_alias="HUB_INTERNAL_URL",
-        description="GTM Hub base URL for the server-side sign-in check only; empty means hub_url",
+        description="GTM Hub base URL for the server-side access checks only; empty means hub_url",
+    )
+    hub_service_token: str = Field(
+        default="",
+        validation_alias="HUB_SERVICE_TOKEN",
+        description=(
+            "The hub's SSO_SERVICE_TOKEN: lets this server ask whether the owner of a personal API key "
+            "(X-API-Key) still has access. Without it those keys answer 503"
+        ),
     )
     app_public_url: str = Field(
         default="https://crawldoctor.agitracker.io",

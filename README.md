@@ -196,17 +196,34 @@ only when CrawlDoctor is opened on its own; inside the hub, the hub's sidebar ha
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `HUB_URL` | `https://hub.agitracker.io` | GTM Hub base URL |
-| `HUB_INTERNAL_URL` | `HUB_URL` | Base URL for the server-side sign-in check only. On gtm-apps-1: `http://hub:3000`, the hub's container on the shared `gtm` network, so the check doesn't go out through Cloudflare |
+| `HUB_INTERNAL_URL` | `HUB_URL` | Base URL for the server-side access checks only. On gtm-apps-1: `http://hub:3000`, the hub's container on the shared `gtm` network, so the check doesn't go out through Cloudflare |
+| `HUB_SERVICE_TOKEN` | none | The hub's `SSO_SERVICE_TOKEN`: lets CrawlDoctor ask the hub whether the owner of a personal API key still has access. Without it every `X-API-Key` request answers 503; everything else works |
 | `APP_PUBLIC_URL` | `https://crawldoctor.agitracker.io` | Where the hub sends people back after sign-in |
 | `HUB_APP_SLUG` | `crawldoctor` | This app's slug in the hub |
 | `HUB_SSO_DISABLED` | `false` | Local development only: skip the hub; everyone is `dev@localhost` (admin) |
 | `CRAWLDOCTOR_ALLOW_PASSWORD_LOGIN` | `false` | Break-glass: re-enable `POST /api/v1/auth/login` and `PUT /api/v1/auth/password` |
 
-The first five have no `CRAWLDOCTOR_` prefix. No variables were removed: `CRAWLDOCTOR_ADMIN_*` still
+The first six have no `CRAWLDOCTOR_` prefix. No variables were removed: `CRAWLDOCTOR_ADMIN_*` still
 bootstrap the local `admin` account, which can only sign in while `CRAWLDOCTOR_ALLOW_PASSWORD_LOGIN=true`
 (set a strong `CRAWLDOCTOR_ADMIN_PASSWORD` before turning it on). Unchanged: the public `/track/*`
-endpoints and their CORS, `/health`, `/test/*`, export API keys (`X-Export-API-Key`) and per-user API
-keys (`X-API-Key`).
+endpoints and their CORS, `/health`, `/test/*` and export API keys (`X-Export-API-Key`, for machines: they
+belong to nobody and the hub is not asked).
+
+#### Personal API keys (`X-API-Key`)
+
+A key works only while its owner may use CrawlDoctor in the hub. The server asks the hub
+(`GET /api/sso/member`, with `HUB_SERVICE_TOKEN`) by the hub user id stored in `users.hub_user_id` at
+sign-in:
+
+| Answer to the request | When |
+| --- | --- |
+| `403`, with the reason | The owner was removed or blocked, lost access, or CrawlDoctor is paused in the hub. Takes effect within a minute (a yes is cached for 60 seconds, a no for 10) |
+| `403`, asking the owner to sign in once | No hub user id is stored yet: they haven't opened CrawlDoctor since this check was added (December 2026). Opening it once makes the same key work again. Local accounts that never sign in through the hub can't use a key |
+| `503` | The hub can't be reached or gives no usable answer, and it hasn't said yes in the last 5 minutes. Within those 5 minutes the key keeps working, so a hub restart doesn't break a running export |
+| `401` | Unknown key |
+
+If someone is removed from the hub and their address later gets a new hub account, the old key is replaced
+at that account's first sign-in: make a new one with `POST /api/v1/auth/api-key/regenerate`.
 
 ### Custom Crawler Patterns
 
@@ -226,7 +243,7 @@ Add custom crawler detection patterns via the admin panel:
 
 ### Authentication
 ```bash
-# Use your API key
+# Use your personal API key (works while you have access in the GTM Hub)
 curl -H "X-API-Key: your-api-key" \
      "https://your-domain.com/api/v1/analytics/summary"
 

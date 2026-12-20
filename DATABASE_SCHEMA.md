@@ -225,6 +225,7 @@ CrawlDoctor is a web analytics and visitor tracking system that monitors website
 | `last_login` | TIMESTAMPTZ | YES | Last login timestamp |
 | `created_at` | TIMESTAMPTZ | YES | Account creation time |
 | `updated_at` | TIMESTAMPTZ | YES | Last update time |
+| `hub_user_id` | VARCHAR(255) | YES | GTM Hub user id, stored at sign-in; API keys are checked with the hub by it |
 | `api_key` | VARCHAR(64) | YES | **UNIQUE** - API authentication key |
 | `api_key_created_at` | TIMESTAMPTZ | YES | API key creation time |
 | `timezone` | VARCHAR(50) | YES | User's timezone preference |

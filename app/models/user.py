@@ -20,6 +20,10 @@ class User(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     
+    # The GTM Hub's id for this person, stored at hub sign-in (NULL until then). An API key only
+    # works while the hub says this member still has access.
+    hub_user_id = Column(String(255))
+
     # API Key for programmatic access
     api_key = Column(String(64), unique=True, index=True)
     api_key_created_at = Column(DateTime(timezone=True))
