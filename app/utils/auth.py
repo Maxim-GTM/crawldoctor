@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 import structlog
 
 from app.database import get_db
-from app.services.auth import AuthService
+from app.services.auth import ApiKeyRefused, AuthService
 from app.models.user import User
 from app.config import settings
 
@@ -69,13 +69,17 @@ async def get_current_user(
     
     Supports two authentication methods:
     1. Bearer token in Authorization header
-    2. API key in X-API-Key header
+    2. API key in X-API-Key header, while its owner still has access in the GTM Hub
     """
     user = None
+    refused = None
     
     # Try API key authentication first
     if api_key:
-        user = await auth_service.authenticate_api_key(db, api_key)
+        try:
+            user = await auth_service.authenticate_api_key(db, api_key)
+        except ApiKeyRefused as e:
+            refused = e
         if user:
             return user
     
@@ -85,6 +89,9 @@ async def get_current_user(
         user = await auth_service.get_current_user(db, token)
         if user:
             return user
+    
+    if refused:
+        raise HTTPException(status_code=refused.status_code, detail=str(refused))
     
     # No valid authentication found
     raise HTTPException(

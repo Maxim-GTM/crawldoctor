@@ -11,11 +11,20 @@ import structlog
 
 from app.config import settings
 from app.models.user import User
+from app.services import hub
 
 logger = structlog.get_logger()
 
 # Password hashing context
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+class ApiKeyRefused(Exception):
+    """A real API key that may not be used now; str() tells its owner why and what to do."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class AuthService:
@@ -100,18 +109,60 @@ class AuthService:
         db: Session,
         api_key: str
     ) -> Optional[User]:
-        """Authenticate using API key."""
+        """Authenticate using API key.
+
+        A key works only while its owner may still use CrawlDoctor in the GTM Hub, where people are
+        added, blocked and removed. Returns None for an unknown key; raises ApiKeyRefused for a real
+        one whose owner the hub refuses, or can't vouch for.
+        """
         user = db.query(User).filter(
             User.api_key == api_key,
             User.is_active == True
         ).first()
         
-        if user:
-            logger.info("API key authentication successful", user_id=user.id)
-        else:
+        if not user:
             logger.warning("API key authentication failed", api_key=api_key[:8] + "...")
+            return None
         
+        if not settings.hub_sso_disabled:
+            user_id, hub_user_id = user.id, user.hub_user_id
+            # Give the pooled connection back before waiting for the hub: enough waiting requests
+            # would otherwise empty the pool, and the next checkout blocks the event loop.
+            db.rollback()
+            await self._require_hub_access(user_id, hub_user_id)
+            # Read again: the key may have been replaced, or the user deactivated, meanwhile.
+            user = db.query(User).filter(
+                User.id == user_id,
+                User.api_key == api_key,
+                User.is_active == True
+            ).first()
+            if not user:
+                return None
+        
+        logger.info("API key authentication successful", user_id=user.id)
         return user
+    
+    async def _require_hub_access(self, user_id: int, hub_user_id: Optional[str]) -> None:
+        """Raise ApiKeyRefused unless the hub says this user may still use CrawlDoctor."""
+        if not hub_user_id:
+            # Not signed in since hub_user_id was added (or a local-only account, which never is).
+            logger.warning("API key refused: owner has no GTM Hub id", user_id=user_id)
+            raise ApiKeyRefused(
+                403,
+                "This API key isn't linked to a GTM Hub account yet. Its owner needs to open CrawlDoctor "
+                f"once, signed in through the hub ({settings.app_public_url}); the key then works again."
+            )
+        try:
+            await hub.verify_member(hub_user_id)
+        except hub.MemberForbidden as e:
+            logger.warning("API key refused by the GTM Hub", user_id=user_id, reason=str(e))
+            raise ApiKeyRefused(403, f"This API key's owner can't use CrawlDoctor: {e}.") from e
+        except hub.HubUnavailable as e:
+            raise ApiKeyRefused(
+                503,
+                "Couldn't confirm with the GTM Hub that this API key's owner still has access. "
+                "Try again shortly."
+            ) from e
     
     async def create_user(
         self,
@@ -159,6 +210,7 @@ class AuthService:
     ) -> User:
         """Find or create the local user for a GTM Hub identity and mirror its name and role."""
         email = hub_user["email"].strip().lower()
+        hub_user_id = str(hub_user.get("id") or "") or None
         name = (hub_user.get("name") or "").strip()[:100] or None
         is_admin = hub_user.get("role") == "admin"
 
@@ -172,6 +224,7 @@ class AuthService:
                 full_name=name,
                 is_active=True,
                 is_superuser=is_admin,
+                hub_user_id=hub_user_id,
                 api_key=self.generate_api_key(),
                 api_key_created_at=datetime.now(timezone.utc)
             )
@@ -188,6 +241,16 @@ class AuthService:
 
         if not user.is_active:
             return user
+
+        # API keys are checked with the hub by this id (authenticate_api_key).
+        if hub_user_id and user.hub_user_id != hub_user_id:
+            if user.hub_user_id:
+                # Another hub account has this email now (the old one was removed, then the address
+                # given to someone else or re-added). Its key must not come back to life with it.
+                user.api_key = self.generate_api_key()
+                user.api_key_created_at = datetime.now(timezone.utc)
+                logger.warning("New GTM Hub account for this email: API key replaced", user_id=user.id)
+            user.hub_user_id = hub_user_id
 
         # The hub is the source of truth for the role: re-sync it on every sign-in.
         user.is_superuser = is_admin
