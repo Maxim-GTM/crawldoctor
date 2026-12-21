@@ -3,7 +3,8 @@ fastapi==0.162.0
 # CVE-2026-54283 in starlette; CVE-2026-63374 in anyio).
 starlette==1.9.0
 anyio==4.15.1
-uvicorn[standard]==0.24.0
+# 0.31.1 or later for the MCP library (Claude through the GTM Hub, app/hub_mcp)
+uvicorn[standard]==0.58.0
 sqlalchemy==2.0.23
 alembic==1.12.1
 psycopg2-binary==2.9.9
@@ -35,3 +36,6 @@ aio-pika>=9.0.0
 # asyncpg is kept as an opt-in alternative (CRAWLDOCTOR_DATABASE_ASYNC_DRIVER=asyncpg).
 psycopg[binary]>=3.1
 asyncpg>=0.29.0
+# Claude through the GTM Hub (app/hub_mcp/gtm_mcp.py, the hub's Python kit)
+mcp>=2.4,<3
+cryptography>=42

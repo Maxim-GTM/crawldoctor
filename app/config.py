@@ -199,6 +199,13 @@ class Settings(BaseSettings):
             "An empty list accepts every page"
         ),
     )
+    # Claude, through the GTM Hub (/api/mcp). Its reports run apart from website tracking: their own
+    # threads and database connections, a few at a time per app worker, each statement time-limited.
+    mcp_max_concurrent_calls: int = Field(default=2, description="Claude reports running at once per app worker")
+    mcp_queue_seconds: float = Field(default=15, description="How long a Claude call waits for its turn before it is refused")
+    mcp_statement_timeout_ms: int = Field(default=15000, description="Statement timeout for Claude's queries (milliseconds)")
+    mcp_export_link_minutes: int = Field(default=15, description="How long an export link from Claude works")
+
     maxdar_database_url: Optional[str] = Field(
         default=None,
         description=(
