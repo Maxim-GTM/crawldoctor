@@ -239,6 +239,101 @@ Add custom crawler detection patterns via the admin panel:
 }
 ```
 
+## 🧠 Claude through the GTM Hub (MCP)
+
+Claude Code reaches CrawlDoctor through the GTM Hub's MCP server (`https://hub.agitracker.io/mcp`, Google
+sign-in there). For each call the hub signs a 60-second pass for one member and this dashboard (slug
+`crawldoctor`) and relays the call to `POST /api/mcp` here; Claude sees the tools as `crawl_<tool>`.
+
+- **The pass is the sign-in.** `app/hub_mcp/gtm_mcp.py` is the hub's Python kit (`kit/python/gtm_mcp.py`
+  in Maxim-GTM/gtm-hub), copied unchanged: change it there first. It checks the pass with the hub's public
+  keys (`{HUB_INTERNAL_URL or HUB_URL}/api/auth/jwks`), so no secret is shared. Personal API keys and
+  dashboard tokens are refused at `/api/mcp`.
+- **The same functions and checks as the screens.** Every tool calls what the API routes call
+  (`app/api/analytics.py`, `app/api/admin.py`). Admin-only stays admin-only, by the hub member's role.
+  Funnels are each member's own, as on the Funnels screen; a member's first funnel change through
+  Claude creates their CrawlDoctor account the way their first hub sign-in would.
+- **Levels** (the hub enforces them per member): everything reads except `edit_funnel` (change) and
+  `maintenance` (delete for rebuilding summaries, outside for IP look-ups, read with `dryRun`). The hub
+  holds the last two for a preview (`dryRun: true`) and the person's yes.
+- **Asking first.** A report without a period answers with the question and its options instead of
+  guessing (the screens start on different periods). `ask_first` gives the questions for a report, a funnel,
+  a funnel change or maintenance; `edit_funnel` saves nothing until the call says who decided (`decidedBy`).
+- **People.** Lists (leads, people, journeys, funnel people, AI-referred leads, live events) mask names
+  (initials) and emails (first letter and domain) and leave out form answers and URL parameters.
+  `get_visitor` shows one person in full, as the screens do; sessions never show the IP address.
+  Lists are paged (at most 100 rows a call) and say whether there are more.
+- **Exports** are a download link the export tool signs (`/api/mcp/export/<link>`): the screens' CSV,
+  for the member who asked, for `CRAWLDOCTOR_MCP_EXPORT_LINK_MINUTES` (15). Each download asks the hub
+  again whether that member still has access (as personal API keys do, so it needs `HUB_SERVICE_TOKEN`).
+  The link is kept out of the app's and nginx's logs.
+
+### Kept apart from website tracking
+
+Tracking (`/track/*`) runs on each app worker's event loop with the async engine. Claude's calls never
+do: each runs in a worker thread, at most `CRAWLDOCTOR_MCP_MAX_CONCURRENT_CALLS` (2) at once per worker,
+on a connection pool of its own (that many plus one, for an export). A call that can't start within
+`CRAWLDOCTOR_MCP_QUEUE_SECONDS` (15) answers "busy, try again in a minute". Every transaction sets its own
+`statement_timeout` (`CRAWLDOCTOR_MCP_STATEMENT_TIMEOUT_MS`, 15000) and `lock_timeout` with `SET LOCAL`,
+which holds through Neon's transaction-mode pooler, and reads run `READ ONLY`. nginx gives `/api/mcp` a
+120-second read timeout (a turn plus its queries can pass the 60 seconds `/api/` allows).
+
+The dashboard's own report routes are `async def` routes that query the database synchronously, so they
+run on the event loop the tracker shares. Measured with one worker (all traffic on one event loop) on a
+local synthetic database shaped like production (130k page views, 390k events and 100k sessions over 30
+days), tracker events at 20 a second, reports over 30 days back to back:
+
+| Reports run through | At once | Each report took | Tracker p50 | p95 | p99 | `/health` p95 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| (none) | 0 | | 13 ms | 18 ms | 2.0 s | 1.4 ms |
+| Claude (MCP) | 4 | 0.3 s (918 done) | 10 ms | 22 ms | 2.0 s | 2.2 ms |
+| Claude (MCP) | 8 | 0.6 s (939 done) | 10 ms | 64 ms | 2.0 s | 2.2 ms |
+| The dashboard's routes | 4 | 0.6 s (1,616 done) | 8.1 s | 11.6 s | 13.2 s | 6.3 s |
+| **Each report query 1 s slower** | | | | | | |
+| (none) | 0 | | 13 ms | 374 ms | 1.2 s | 1.7 ms |
+| Claude (MCP) | 4 | 13 s (23 done) | 13 ms | 336 ms | 1.2 s | 1.5 ms |
+| Claude (MCP) | 8 | 15 s (30 done, 6 answered busy) | 12 ms | 487 ms | 1.3 s | 1.6 ms |
+| The dashboard's routes | 4 | 20 s (69 done) | every request timed out (30 s) | | | timed out |
+
+The second half holds every query of the dashboard's and Claude's engines 1 s longer (the tracker's engine
+is left alone), standing in for slow production queries. `/health` touches no database, so it shows whether
+the event loop is free. The p99 of 1-2 s is there with no reports too: the local database, not the loop.
+
+### What each screen does, and the tool that does it
+
+| Screen | Action | Tool |
+| --- | --- | --- |
+| Overview | Tiles with the change on the period before, traffic mix, top sources and campaigns, daily trend | `overview` |
+| Overview | Top pages card · Funnels card | `top_pages` · `funnels` |
+| Overview | Export visits / events as CSV | `export` (`kind: visits / events`) |
+| Overview | Rebuild summaries (30 days) | `maintenance` (`rebuild_summaries`, admins, held) |
+| Overview | Delete all data | None, on purpose: the hub plan lists it under "no tool exists". An admin does it on the screen |
+| Overview | Recent activity (each page view) | `list_activity` (sessions or events) and `get_visitor`; page views by page are `top_pages`. A per-page-view list adds nothing Claude can't get from those |
+| Live events | The newest events | `list_activity` (`view: events`). The live stream (SSE) isn't a tool: a call returns once |
+| Sessions | List · open one | `list_activity` (`view: sessions`) · `get_visitor` (a session ID) |
+| Users | List · open one | `list_activity` (`view: people`) · `get_visitor` (a client ID) |
+| Pages | Top pages, filters | `top_pages` |
+| Channels · AI referrals · Companies | The reports | `channels` · `ai_referrals` · `companies` |
+| Funnels | Stages, timing, who reached or dropped off at a step | `funnels` |
+| Funnels | Edit funnels (add, change, remove) | `edit_funnel` (asks first; one funnel per call) |
+| Journeys | List, filters, sort · timeline · export | `list_journeys` · `get_visitor` · `export` |
+| Leads | List, search · lead detail · export | `list_leads` · `get_visitor` · `export` |
+| Tracking health | Sites and tracking IDs | `tracking_health` |
+| Install tracking | The snippet | None: a fixed script tag, nothing to read or change |
+| Search (⌘K) | Find a person, session or page | None: `list_leads` / `list_activity` (`q`) and `top_pages` (`path`) find the same |
+| Filters | Value suggestions | None: the tools take the values; `ask_first` offers the real goal pages for a funnel |
+| Sign-in, API keys | | None, on purpose: the hub signs Claude in |
+| (API only) | Look up visitor IPs (`/admin/enrich-ips`) | `maintenance` (`enrich_ips`, admins, held). Runs in the background: the route's inline loop takes minutes |
+| (API only) | Location backfills, admin stats, users, recent activity | None: no screen uses them |
+
+### Tests
+
+`tests/test_hub_mcp.py` calls the server as the hub does (signed passes, JSON-RPC) on in-memory SQLite:
+levels, the tool list's size (under 25 KB, instructions under 3,800 characters), questions instead of
+defaults, masking, paging, funnel edits, admin checks, export links, and the slot limit. With
+`CRAWLDOCTOR_TEST_PG_URL` set to a migrated Postgres database it also checks read-only transactions,
+statement timeouts, funnel counts against the screen's function and a person in full.
+
 ## 📈 API Usage
 
 ### Authentication

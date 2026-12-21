@@ -201,14 +201,18 @@ class _LogRequestsMiddleware:
 
         start_time = time.time()
         request = Request(scope, receive)
+        url, path = str(request.url), request.url.path
+        if path.startswith("/api/mcp/export/"):
+            # The link is the key: keep it out of the logs
+            url, path = url.split("/api/mcp/export/", 1)[0] + "/api/mcp/export/…", "/api/mcp/export/…"
 
         logger.info(
             "Request received",
             method=request.method,
-            url=str(request.url),
+            url=url,
             client_ip=_get_client_ip(request),
             user_agent=request.headers.get("user-agent", ""),
-            path=request.url.path,
+            path=path,
         )
 
         status_code = 500
@@ -226,7 +230,7 @@ class _LogRequestsMiddleware:
             logger.info(
                 "Request completed",
                 method=request.method,
-                url=str(request.url),
+                url=url,
                 status_code=status_code,
                 process_time=f"{time.time() - start_time:.3f}s",
             )
@@ -234,7 +238,7 @@ class _LogRequestsMiddleware:
             logger.error(
                 "Request failed",
                 method=request.method,
-                url=str(request.url),
+                url=url,
                 error=str(e),
                 process_time=f"{time.time() - start_time:.3f}s",
             )
@@ -297,6 +301,15 @@ async def internal_error_handler(request: Request, exc):
         }
     )
 
+
+# Claude, through the GTM Hub: the MCP server at /api/mcp (the hub's pass is the sign-in there) and the
+# export links its export tool makes. Added before the app starts, so it joins the lifespan.
+from app.hub_mcp import exports as mcp_exports
+from app.hub_mcp.gtm_mcp import add_to_starlette
+from app.hub_mcp.server import hub as mcp_hub
+
+add_to_starlette(app, mcp_hub)
+app.include_router(mcp_exports.router)
 
 # Include routers
 app.include_router(tracking_router)
