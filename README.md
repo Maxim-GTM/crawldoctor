@@ -266,7 +266,7 @@ sign-in there). For each call the hub signs a 60-second pass for one member and 
 - **Exports** are a download link the export tool signs (`/api/mcp/export/<link>`): the screens' CSV,
   for the member who asked, for `CRAWLDOCTOR_MCP_EXPORT_LINK_MINUTES` (15). Each download asks the hub
   again whether that member still has access (as personal API keys do, so it needs `HUB_SERVICE_TOKEN`).
-  The link is kept out of the app's and nginx's logs.
+  The link is kept out of the app's and nginx's logs; a dead one answers 410 with what to do.
 
 ### Kept apart from website tracking
 
@@ -330,7 +330,10 @@ the event loop is free. The p99 of 1-2 s is there with no reports too: the local
 
 `tests/test_hub_mcp.py` calls the server as the hub does (signed passes, JSON-RPC) on in-memory SQLite:
 levels, the tool list's size (under 25 KB, instructions under 3,800 characters), questions instead of
-defaults, masking, paging, funnel edits, admin checks, export links, and the slot limit. With
+defaults, masking, paging, funnel edits, admin checks, export links, and the slot limit. The hub's monitor
+lists the tools every 5 minutes as a system identity no one signs in as: that works without the member in
+our tables and uses no database connection. Only the exact path `/api/mcp` (POST, GET, DELETE) takes a pass
+instead of the dashboard's sign-in; `/api/mcpx`, `/api/mcp/<anything>` and the dashboard's own API don't. With
 `CRAWLDOCTOR_TEST_PG_URL` set to a migrated Postgres database it also checks read-only transactions,
 statement timeouts, funnel counts against the screen's function and a person in full.
 

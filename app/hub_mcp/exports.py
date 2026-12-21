@@ -148,7 +148,8 @@ def busy() -> bool:
 async def download(token: str):
     claims = read(token)
     if not claims:
-        raise HTTPException(status_code=404, detail="This export link isn't valid or has run out. Ask Claude for a new one.")
+        # 410, not 404: the app's 404 handler would replace this message with its own.
+        raise HTTPException(status_code=410, detail="This export link isn't valid or has run out. Ask Claude for a new one.")
     try:
         await hub.verify_member(claims["m"])
     except hub.MemberForbidden as e:

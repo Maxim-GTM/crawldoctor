@@ -194,6 +194,56 @@ def test_the_tool_list_stays_small(client: Any) -> None:
     assert init["result"]["instructions"] == INSTRUCTIONS
 
 
+MONITOR = {"sub": "hub-monitor", "email": "monitor@hub.agitracker.io", "name": "GTM Hub monitor", "role": "user"}
+
+
+def test_the_hubs_monitor_lists_tools_without_touching_the_database(client: Any, sqlite: Any) -> None:
+    """Every 5 minutes the hub lists each dashboard's tools as a system identity nobody signed in as: starting a
+    call and listing must work without that member in our tables, and must write (or even read) nothing."""
+    from sqlalchemy import event
+
+    from app.database import engine as dashboard_engine
+
+    used: list[str] = []
+    listeners = [(e, lambda *a, n=name: used.append(n)) for e, name in ((sqlite, "mcp"), (dashboard_engine, "dashboard"))]
+    for e, fn in listeners:
+        event.listen(e, "checkout", fn)
+    try:
+        status, body = rpc(client, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "gtm-hub", "version": "1"}}, make_pass(**MONITOR))
+        assert status == 200 and body["result"]["serverInfo"]["name"] == "crawldoctor"
+        status, body = rpc(client, "tools/list", authorization=make_pass(**MONITOR))
+        assert status == 200 and {t["name"] for t in body["result"]["tools"]} == TOOLS
+    finally:
+        for e, fn in listeners:
+            event.remove(e, "checkout", fn)
+    assert used == [], "listing tools must not use the database"
+    db = sessionmaker(bind=sqlite)()
+    assert db.query(User).filter(User.hub_user_id == "hub-monitor").count() == 0
+    db.close()
+
+
+def test_only_the_exact_mcp_path_skips_the_dashboards_sign_in() -> None:
+    """The pass is the sign-in at /api/mcp alone (POST, GET, DELETE). Nothing next to it gets in without one."""
+    from app.main import app as real_app
+
+    # The kit's route: exactly /api/mcp, for the methods MCP uses (Starlette adds HEAD to GET).
+    kit = [r for r in real_app.router.routes if type(r).__name__ == "Route" and str(getattr(r, "path", "")).startswith("/api/mcp")]
+    assert [(r.path, sorted(r.methods)) for r in kit] == [("/api/mcp", ["DELETE", "GET", "HEAD", "POST"])]
+    plain = TestClient(real_app, raise_server_exceptions=False)  # no lifespan: nothing below may get far enough to need it
+    assert plain.post("/api/mcp", content="{}", headers=HEADERS).status_code == 401
+    assert plain.post("/api/mcp/", content="{}", headers=HEADERS).status_code == 401  # redirected to /api/mcp, which checks
+    assert plain.put("/api/mcp", content="{}", headers={**HEADERS, "authorization": make_pass()}).status_code == 405
+    for path in ("/api/mcpx", "/api/mcp/tools", "/api/mcp/export", "/api/mcp/x/y"):
+        assert plain.post(path, content="{}", headers={**HEADERS, "authorization": make_pass()}).status_code in (404, 405), path
+        assert plain.get(path, headers={"authorization": make_pass()}).status_code in (404, 405), path
+    # Export links carry their own check (a signed link, and the hub asked again), never a pass.
+    assert plain.get("/api/mcp/export/not-a-link", headers={"authorization": make_pass()}).status_code == 410
+    # A hub pass is no sign-in for the dashboard's own API, however the path is spelled.
+    for path in ("/api/v1/analytics/summary", "/api/mcp/../v1/analytics/summary", "/api/mcp/%2E%2E/v1/analytics/summary"):
+        status = plain.get(path, headers={"authorization": make_pass()}).status_code
+        assert status in (401, 404), (path, status)
+
+
 @pytest.mark.parametrize("authorization", ["", "Bearer cd_personal_api_key", None])
 def test_without_a_hub_pass_nothing_answers(client: Any, authorization: str | None) -> None:
     auth = make_pass(aud="gtm:another-dashboard") if authorization is None else authorization
@@ -449,7 +499,7 @@ def test_export_links_end(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     body, sig = token.split(".")
     forged = b64(json.dumps({"k": "visits", "m": "hub-jane", "f": {}, "x": int(time.time()) + 600, "n": "0"}).encode())
     assert exports.read(f"{forged}.{sig}") is None and exports.read("nonsense") is None
-    assert client.get(f"/api/mcp/export/{forged}.{sig}").status_code == 404
+    assert client.get(f"/api/mcp/export/{forged}.{sig}").status_code == 410
     monkeypatch.setattr(hub_sso, "verify_member", refuse)
     res = client.get(f"/api/mcp/export/{token}")
     assert res.status_code == 403 and "no longer have access" in res.json()["detail"]
